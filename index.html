@@ -2,8 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#111317">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/vault-192.png">
 <title>Vinyl Vault</title>
 <meta name="description" content="Your personal vinyl record collection tracker. Crate-digging, catalogued.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -274,7 +276,7 @@
   <div class="lock-form">
     <input class="lock-input" id="lock-input" type="password" placeholder="••••••" autocomplete="current-password" autocorrect="off" spellcheck="false">
     <div class="lock-err" id="lock-err"></div>
-    <button class="lock-btn" id="lock-btn" type="button" onclick="attemptUnlock()">Unlock Vault</button>
+    <button class="lock-btn" id="lock-btn" type="button">Unlock Vault</button>
   </div>
 </div>
 
@@ -320,6 +322,7 @@
     <div class="stat total"><span class="n" id="stat-total">—</span><span class="l">Total</span></div>
   </div>
 
+  <details id="overlap" hidden style="margin:12px 0;font-size:14px;line-height:1.6"></details>
   <nav class="tabs">
     <button class="tab active" data-tab="owned">My Collection</button>
     <button class="tab" data-tab="want">Want List</button>
@@ -357,14 +360,20 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5A2.5 2.5 0 015.5 6h1.2l1-1.6A1 1 0 018.5 4h7a1 1 0 01.8.4l1 1.6h1.2A2.5 2.5 0 0121 8.5v8A2.5 2.5 0 0118.5 19h-13A2.5 2.5 0 013 16.5z"/><circle cx="12" cy="12.5" r="3.3"/></svg>
         Scan a record
       </button>
-      <div class="scan-status" id="scan-status"></div>
+      <details style="margin-top:12px"><summary>Enter barcode or find album details</summary>
+        <div class="field" style="margin:10px 0"><label for="lookup">Barcode or artist and album</label>
+        <input id="lookup" autocomplete="off" placeholder="Type a barcode or album name"></div>
+        <button type="button" class="chip" id="find-release">Find matches</button>
+      </details>
+      <div class="scan-status" role="status" id="scan-status"></div>
       <div class="scan-results" id="scan-results"></div>
     </div>
     <div class="scan-or">or enter details</div>
     <form id="add-form" autocomplete="off">
-      <div class="formmsg" id="form-msg"></div>
       <div class="field"><label for="f-artist">Artist</label><input id="f-artist" type="text" required placeholder="e.g. J Dilla"></div>
       <div class="field"><label for="f-album">Album</label><input id="f-album" type="text" required placeholder="e.g. Donuts"></div>
+      <div id="duplicate" role="status" hidden></div>
+      <div class="formmsg" role="status" id="form-msg"></div>
       <div class="field"><label for="f-status">Status</label><select id="f-status"><option value="Owned">Owned</option><option value="Want">Want</option></select></div>
       <div class="field"><label for="f-genre">Genre</label><input id="f-genre" type="text" placeholder="e.g. Hip-Hop"></div>
       <div class="field"><label for="f-source">Source List</label>
@@ -450,6 +459,7 @@ async function attemptUnlock(){
   const input = document.getElementById("lock-input");
   const errEl = document.getElementById("lock-err");
   const btn   = document.getElementById("lock-btn");
+  if(btn.disabled) return;
   if(Date.now() < _lockUntil){
     const secs = Math.ceil((_lockUntil - Date.now()) / 1000);
     errEl.textContent = "Too many attempts. Try again in " + secs + "s.";
@@ -461,7 +471,7 @@ async function attemptUnlock(){
   // Test the token by making a real GET request to the Apps Script
   try {
     const url = SCRIPT_URL + "?token=" + encodeURIComponent(token);
-    const res = await fetch(url);
+    const res = await fetch(url, {cache:"no-store",signal:AbortSignal.timeout(20000)});
     let json;
     // Try to parse JSON; if it fails the script may have returned HTML (auth redirect)
     try {
@@ -472,11 +482,11 @@ async function attemptUnlock(){
       btn.disabled = false; btn.textContent = "Unlock Vault";
       return;
     }
-    console.log("VV unlock response:", json);
+    if(json.success) input.value = "";
     if(json.success){
       saveToken(token);
       hideLockScreen();
-      RECORDS = json.records || [];
+      RECORDS = validRows(json.records);
       FAMILY_KEY = RECORDS.length ? (Object.keys(RECORDS[0]).find(k => /^(for|family|recipient|gift for)$/i.test(k)) || null) : null;
       renderAll();
     } else if(json.error === "Unauthorized") {
@@ -505,7 +515,7 @@ async function attemptUnlock(){
 
 document.getElementById("lock-btn-header").addEventListener("click", () => {
   clearToken();
-  showLockScreen();
+  location.reload();
 });
 
 // ============================================================
@@ -545,13 +555,13 @@ const famNames = rec => FAMILY_KEY ? F(rec,FAMILY_KEY).split(",").map(s=>s.trim(
 function esc(s){ return (s||"").replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
 /* ---------- fetch (now authenticated via Apps Script doGet) ---------- */
-async function fetchSheet(){
+async function fetchSheet(restore = false){
   const token = getSavedToken();
   if(!token){ showLockScreen(); return; }
   showLoading();
   try{
     const url = SCRIPT_URL + "?token=" + encodeURIComponent(token);
-    const res = await fetch(url);
+    const res = await fetch(url, {cache:"no-store"});
     const json = await res.json();
     if(!json.success){
       if(json.error === "Unauthorized"){
@@ -559,10 +569,14 @@ async function fetchSheet(){
       }
       throw new Error(json.error || "Unknown error from server.");
     }
-    RECORDS = json.records || [];
+    if(getSavedToken() !== token) return false;
+    if(restore) hideLockScreen();
+    RECORDS = validRows(json.records);
     FAMILY_KEY = RECORDS.length ? (Object.keys(RECORDS[0]).find(k => /^(for|family|recipient|gift for)$/i.test(k)) || null) : null;
     renderAll();
+    return true;
   }catch(err){
+    if(restore) document.getElementById("lock-err").textContent = "Could not reconnect. Check your connection and unlock again.";
     showError(err.message || "Could not load data.");
   }
 }
@@ -573,6 +587,7 @@ function postToScript(payload){
   return fetch(SCRIPT_URL, {
     method: "POST",
     mode: "no-cors",
+    signal: AbortSignal.timeout(30000),
     headers: { "Content-Type": "text/plain;charset=utf-8" },
     body: JSON.stringify({ ...payload, token })
   });
@@ -614,7 +629,10 @@ function loadArt(el){
     img.alt = "";
     img.referrerPolicy = "no-referrer";
     img.onload = () => img.classList.add("in");
-    img.onerror = () => img.remove();
+    img.onerror = () => {
+      img.remove();
+      if(url===direct && term) fetchArt(term).then(fallback=>{if(fallback!==direct) apply(fallback);});
+    };
     img.src = url;
     el.appendChild(img);
   };
@@ -625,7 +643,28 @@ function loadArt(el){
 /* ---------- render ---------- */
 function renderAll(){ renderStats(); renderFilters(); renderList("owned"); renderList("want"); }
 
+function validRows(rows){
+  return (rows || []).filter(r => (F(r,"Artist").trim() || F(r,"Album").trim()) && (isOwned(r) || isWant(r)));
+}
+const normal = value => String(value || "").normalize("NFKC").toLowerCase()
+  .replace(/[’‘]/g,"'").replace(/[–—]/g,"-").trim().replace(/\s+/g," ");
+const albumKey = r => JSON.stringify([normal(r.Artist),normal(r.Album)]);
+const matching = r => RECORDS.filter(other => albumKey(r) === albumKey(other));
 function renderStats(){
+  const groups = new Map();
+  for(const r of RECORDS){
+    const key = albumKey(r);
+    if(!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(r);
+  }
+  const repeats = [...groups.values()].filter(g=>g.length>1);
+  const review = document.getElementById("overlap");
+  review.hidden = !repeats.length;
+  review.innerHTML = "<summary>" + groups.size + " unique titles · Review " + repeats.length +
+    (repeats.length===1 ? " repeated title" : " repeated titles") + "</summary>" +
+    repeats.map(g=>"<strong>"+esc(g[0].Artist)+" — "+esc(g[0].Album)+"</strong><br>"+
+      g.map(r=>esc(r.Status)+" · "+esc(r.Notes || "No notes")).join("<br>")).join("<br>");
+
   document.getElementById("stat-owned").textContent = RECORDS.filter(isOwned).length;
   document.getElementById("stat-want").textContent  = RECORDS.filter(isWant).length;
   document.getElementById("stat-total").textContent = RECORDS.length;
@@ -684,7 +723,7 @@ function card(rec, i){
 
   const directImg = F(rec,"Image URL").trim();
   const term = (F(rec,"Artist") + " " + F(rec,"Album")).trim();
-  const artAttrs = directImg ? ('data-img="' + esc(directImg) + '"') : ('data-term="' + esc(term) + '"');
+  const artAttrs = directImg ? ('data-img="' + esc(directImg) + '" data-term="' + esc(term) + '"') : ('data-term="' + esc(term) + '"');
 
   return '<article class="card" style="animation-delay:' + Math.min(i*40,400) + 'ms">'
     + '<div class="art" ' + artAttrs + '>' + vinyl(labelColor) + '</div>'
@@ -780,7 +819,8 @@ async function initBarcodeDetector(){
   if(!("BarcodeDetector" in window)) return null;
   try {
     const supported = await BarcodeDetector.getSupportedFormats().catch(()=>[]);
-    const formats = supported.length ? supported : ['ean_13','ean_8','upc_a','upc_e','code_128','code_39','qr_code'];
+    const formats = ["ean_13","ean_8","upc_a","upc_e"].filter(f=>!supported.length || supported.includes(f));
+    if(!formats.length) return null;
     return new BarcodeDetector({ formats });
   } catch(e){ return null; }
 }
@@ -988,8 +1028,12 @@ function itunesSearch(term, limit){
 
 // MusicBrainz barcode lookup
 async function lookupBarcode(code){
+  code = String(code).replace(/[\s-]/g,"");
+  if(!/^(?:\d{8}|\d{12,13})$/.test(code)) return [];
+  const alt = code.length===12 ? "0"+code : code.length===13 && code.startsWith("0") ? code.slice(1) : "";
+  const query = "barcode:"+code+(alt ? " OR barcode:"+alt : "");
   try{
-    const r = await fetch("https://musicbrainz.org/ws/2/release?query=barcode:" + encodeURIComponent(code) + "&fmt=json&limit=3");
+    const r = await fetch("https://musicbrainz.org/ws/2/release?query=" + encodeURIComponent(query) + "&fmt=json&limit=5", {signal:AbortSignal.timeout(10000)});
     if(!r.ok) return [];
     const j = await r.json();
     return (j.releases || []).map(rel => {
@@ -998,13 +1042,28 @@ async function lookupBarcode(code){
       return {
         artist,
         album:  rel.title || "",
-        genre:  "",
+        genre:  rel.genres?.[0]?.name || "",
         img:    "https://coverartarchive.org/release/" + rel.id + "/front-250"
       };
     }).filter(c => c.artist && c.album);
   }catch(e){ return []; }
 }
 
+document.getElementById("find-release").onclick = async function(){
+  const q = field("lookup").value.trim();
+  if(!q) return scanStatus("Enter a barcode or album name first.");
+  this.disabled = true;
+  scanStatus("Searching…");
+  try{
+    const candidates = /^[\d -]+$/.test(q) && q.replace(/\D/g,"").length>=8
+      ? await lookupBarcode(q)
+      : (await itunesSearch(q,6)).map(r=>({
+          artist:r.artistName, album:r.collectionName, genre:r.primaryGenreName,
+          img:(r.artworkUrl100 || "").replace("100x100","300x300")
+        }));
+    processCandidates(candidates,q);
+  }finally{this.disabled=false;}
+};
 function scanStatus(t){ document.getElementById("scan-status").textContent = t || ""; }
 
 function dedupeCandidates(cands){
@@ -1036,11 +1095,13 @@ function processCandidates(cands, query){
 }
 
 function useCandidate(c){
+  document.getElementById("f-genre").value = c.genre || "";
   document.getElementById("f-artist").value = c.artist || "";
   document.getElementById("f-album").value  = c.album  || "";
   if(c.genre) document.getElementById("f-genre").value = c.genre;
   scannedImageUrl = c.img || "";
   document.getElementById("scan-results").innerHTML = "";
+  duplicateNotice();
   if(!c.artist){
     scanStatus("Album found but artist name is missing — please fill it in.");
   } else {
@@ -1049,6 +1110,52 @@ function useCandidate(c){
   document.getElementById("f-artist").scrollIntoView({ behavior:"smooth", block:"center" });
 }
 
+const field = id => document.getElementById(id);
+function duplicateNotice(){
+  const notice = field("duplicate");
+  const hits = matching({Artist:field("f-artist").value,Album:field("f-album").value});
+  notice.hidden = !hits.length;
+  notice.className = hits.length ? "formmsg err" : "";
+  notice.textContent = "";
+  if(!hits.length) return false;
+  notice.textContent = hits.some(isOwned) ? "Already owned. No new copy added. " : "Already on your Want List. ";
+  if(hits.length===1){
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "chip";
+    edit.textContent = isWant(hits[0]) ? "Review as Owned" : "Edit existing record";
+    edit.onclick = () => {
+      openEdit(hits[0]);
+      if(isWant(hits[0])) field("e-status").value = "Owned";
+    };
+    notice.append(edit);
+  }else notice.append("Review the repeated title above.");
+  return true;
+}
+for(const id of ["f-artist","f-album"]) field(id).addEventListener("input",()=>{
+  scannedImageUrl = "";
+  field("form-msg").className = "formmsg";
+  duplicateNotice();
+});
+function showSaved(record){
+  field("add-form").reset();
+  field("lookup").value = "";
+  scannedImageUrl = "";
+  field("scan-results").replaceChildren();
+  scanStatus("");
+  duplicateNotice();
+  field("search").value = searchTerm = "";
+  sourceFilter = familyFilter = "All";
+  renderAll();
+  switchTab(isWant(record) ? "want" : "owned");
+}
+async function verify(record){
+  for(const delay of [600,2000,3500]){
+    await new Promise(resolve=>setTimeout(resolve,delay));
+    if(await fetchSheet() && matching(record).some(r=>Object.keys(record).every(k=>F(r,k).trim()===record[k].trim()))) return true;
+  }
+  return false;
+}
 /* ---------- add form ---------- */
 document.getElementById("add-form").addEventListener("submit", async e => {
   e.preventDefault();
@@ -1068,31 +1175,31 @@ document.getElementById("add-form").addEventListener("submit", async e => {
     msg.textContent = "Artist and Album are required."; msg.className = "formmsg err"; return;
   }
 
-  btn.disabled = true; btn.textContent = "Adding…"; msg.className = "formmsg";
+  if(btn.disabled) return;
+  if(duplicateNotice()){ field("duplicate").scrollIntoView({block:"center"}); return; }
+  const inputs = [...e.target.elements].filter(el=>el!==btn);
+  btn.disabled = true;
+  inputs.forEach(el=>el.disabled=true);
+  field("scan-btn").closest(".scan").inert = true;
+  msg.className = "formmsg";
+  btn.textContent = "Checking collection…";
   try{
-    await postToScript({ action:"add", ...record });
-    msg.textContent = "Added! Verifying and refreshing your vault…"; msg.className = "formmsg ok";
-    e.target.reset();
-    scannedImageUrl = ""; document.getElementById("scan-results").innerHTML = ""; scanStatus("");
-    setTimeout(async () => {
-      await fetchSheet();
-      const exists = RECORDS.some(r =>
-        F(r, "Artist").toLowerCase() === record.Artist.toLowerCase() &&
-        F(r, "Album").toLowerCase() === record.Album.toLowerCase()
-      );
-      if (!exists) {
-        msg.textContent = "Record submitted, but not visible yet. Try refreshing in a moment.";
-        msg.className = "formmsg err";
-        switchTab(record.Status.toLowerCase().includes("want") ? "want" : "owned");
-      } else {
-        msg.textContent = "Added successfully!"; msg.className = "formmsg ok";
-        switchTab(record.Status.toLowerCase().includes("want") ? "want" : "owned");
-      }
-    }, 3000);
+    if(!await fetchSheet()) throw Error("Could not check the collection. Nothing sent.");
+    if(duplicateNotice()){ field("duplicate").scrollIntoView({block:"center"}); return; }
+    btn.textContent = "Saving…";
+    await postToScript({action:"add", ...record});
+    btn.textContent = "Checking saved record…";
+    if(!await verify(record)) throw Error("Save unconfirmed. Search your collection before retrying.");
+    showSaved(record);
   }catch(err){
-    msg.textContent = "Couldn't reach the sheet. Check your connection."; msg.className = "formmsg err";
+    msg.textContent = (err instanceof TypeError || err.name==="TimeoutError") ? "Connection lost. Check your collection before retrying." : err.message;
+    msg.className = "formmsg err";
+    msg.scrollIntoView({block:"center"});
   }finally{
-    btn.disabled = false; btn.textContent = "Add to Vault";
+    inputs.forEach(el=>el.disabled=false);
+    field("scan-btn").closest(".scan").inert = false;
+    btn.disabled = false;
+    btn.textContent = "Add to Vault";
   }
 });
 
@@ -1113,7 +1220,7 @@ function openEdit(rec){
   document.getElementById("edit-msg").textContent = "";
   document.getElementById("edit-modal").classList.remove("hidden");
 }
-function closeEdit(){ document.getElementById("edit-modal").classList.add("hidden"); editOriginal = null; }
+function closeEdit(){ if(field("edit-save").disabled) return; document.getElementById("edit-modal").classList.add("hidden"); editOriginal = null; }
 document.getElementById("edit-cancel").onclick = closeEdit;
 document.getElementById("edit-backdrop").onclick = closeEdit;
 
@@ -1133,30 +1240,41 @@ document.getElementById("edit-save").addEventListener("click", async () => {
   };
   if(!record.Artist || !record.Album){ msg.textContent = "Artist and Album are required."; msg.className = "formmsg err"; return; }
 
-  save.disabled = true; save.textContent = "Saving…"; msg.className = "formmsg";
+  if(save.disabled) return;
+  const original = editOriginal;
+  const controls = [...field("edit-modal").querySelectorAll("input,textarea,select")];
+  controls.forEach(el=>el.disabled=true);
+  save.disabled = true;
+  save.textContent = "Checking…";
+  msg.className = "formmsg";
   try{
-    await postToScript({ action:"update", key: editOriginal, record });
-    msg.textContent = "Saved! Verifying and refreshing…"; msg.className = "formmsg ok";
-    setTimeout(async () => {
-      await fetchSheet();
-      const exists = RECORDS.some(r =>
-        F(r, "Artist").toLowerCase() === record.Artist.toLowerCase() &&
-        F(r, "Album").toLowerCase() === record.Album.toLowerCase() &&
-        F(r, "Status").toLowerCase() === record.Status.toLowerCase()
-      );
-      if (!exists) {
-        msg.textContent = "Update submitted, but changes aren't visible yet. They should sync shortly.";
-        msg.className = "formmsg err";
-        setTimeout(closeEdit, 2500);
-      } else {
-        closeEdit();
-      }
-    }, 3000);
+    if(!await fetchSheet()) throw Error("Cannot check the collection. Nothing sent.");
+    if(matching(original).length!==1) throw Error("Cannot safely identify one original entry. Review the sheet.");
+    if(albumKey(original)!==albumKey(record) && matching(record).length) throw Error("This artist and album already exist.");
+    save.textContent = "Saving…";
+    await postToScript({action:"update", key:original, record});
+    if(!await verify(record)) throw Error("Update unconfirmed. Check the collection before retrying.");
+    save.disabled = false;
+    closeEdit();
+    if(currentTab==="add") showSaved(record);
   }catch(err){
-    msg.textContent = "Couldn't reach the sheet. Try again."; msg.className = "formmsg err";
+    msg.textContent = err.message;
+    msg.className = "formmsg err";
   }finally{
-    save.disabled = false; save.textContent = "Save changes";
+    controls.forEach(el=>el.disabled=false);
+    save.disabled = false;
+    save.textContent = "Save changes";
   }
+});
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(()=>{});
+window.addEventListener("beforeinstallprompt",event=>{
+  event.preventDefault();
+  const install = document.createElement("button");
+  install.className = "chip";
+  install.textContent = "Install Vinyl Vault";
+  field("overlap").before(install);
+  install.onclick = async () => { await event.prompt(); install.remove(); };
 });
 
 /* ---------- go ---------- */
@@ -1167,7 +1285,7 @@ applyThemeIcon();
 // Start by checking for a saved token
 const savedToken = getSavedToken();
 if(savedToken){
-  fetchSheet();
+  fetchSheet(true);
 } else {
   showLockScreen();
 }

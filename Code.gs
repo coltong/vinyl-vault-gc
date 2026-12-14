@@ -103,7 +103,7 @@ function doGet(e) {
           obj[h] = (val instanceof Date) ? val.toLocaleDateString() : String(val === null || val === undefined ? "" : val).trim();
         }
       }
-      records.push(obj);
+      if (obj.Artist || obj.Album) records.push(obj);
     }
 
     return ContentService.createTextOutput(JSON.stringify({ success: true, records: records }))
@@ -118,7 +118,14 @@ function doGet(e) {
 // ============================================================
 // doPost — Authenticated add / update
 // ============================================================
+function albumIdentity_(artist,album) {
+  return JSON.stringify([artist,album].map(function(v) {
+    return String(v || "").normalize("NFKC").toLowerCase().replace(/[’‘]/g,"'").replace(/[–—]/g,"-").trim().replace(/\s+/g," ");
+  }));
+}
+
 function doPost(e) {
+  var lock;
   try {
     var data = JSON.parse(e.postData.contents);
 
@@ -128,6 +135,8 @@ function doPost(e) {
                            .setMimeType(ContentService.MimeType.JSON);
     }
 
+    lock = LockService.getScriptLock();
+    lock.waitLock(15000);
     var sheetId = "1IpetK_EynQ5HLbjcEoQi_ewlkRnEi9UX__JIvw_ugZM";
     var ss = SpreadsheetApp.openById(sheetId);
     var sheet = ss.getSheetByName("Collection_Master");
@@ -176,6 +185,19 @@ function doPost(e) {
         headerMap[hName.toLowerCase()] = c + 1;
       }
     }
+
+    if (!headerMap.artist || !headerMap.album) throw new Error("Missing Artist or Album column.");
+    var proposed = data.action === "add" ? data : data.record;
+    if (!proposed || !String(proposed.Artist || "").trim() || !String(proposed.Album || "").trim()) {
+      throw new Error("Artist and Album are required.");
+    }
+    var n = sheet.getLastRow() - headerRowIndex;
+    var current = n ? sheet.getRange(headerRowIndex+1,1,n,sheet.getLastColumn()).getValues() : [];
+    var keys = current.map(function(row){return albumIdentity_(row[headerMap.artist-1],row[headerMap.album-1]);});
+    var proposedKey = albumIdentity_(proposed.Artist,proposed.Album);
+    var oldKey = data.action==="update" && data.key ? albumIdentity_(data.key.Artist,data.key.Album) : null;
+    if (oldKey && keys.filter(function(k){return k===oldKey;}).length !== 1) throw new Error("Ambiguous or missing original.");
+    if (oldKey!==proposedKey && keys.indexOf(proposedKey)!==-1) throw new Error("Already in collection.");
 
     if (data.action === "add") {
       var newRowIdx = sheet.getLastRow() + 1;
@@ -254,5 +276,9 @@ function doPost(e) {
   } catch(err) {
     return ContentService.createTextOutput(JSON.stringify({ success: false, error: err.toString() }))
                          .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (lock && lock.hasLock()) {
+      try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+    }
   }
 }
