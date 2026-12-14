@@ -194,7 +194,7 @@
   .camera-corner-tr{top:12px;right:12px;border-top-width:3px;border-right-width:3px;border-radius:0 4px 0 0;}
   .camera-corner-bl{bottom:12px;left:12px;border-bottom-width:3px;border-left-width:3px;border-radius:0 0 0 4px;}
   .camera-hint{color:rgba(255,255,255,.7);font-size:13px;text-align:center;line-height:1.5;max-width:320px;}
-  .camera-actions{display:flex;gap:12px;width:100%;max-width:420px;}
+  .camera-overlay{overflow:auto;justify-content:safe center;} .camera-overlay>*{flex-shrink:0} .camera-wrap{max-height:48dvh} .camera-actions{display:flex;gap:12px;width:100%;max-width:420px;}
   .cam-btn{flex:1;padding:14px;border:none;border-radius:13px;font-family:inherit;font-weight:700;font-size:14px;cursor:pointer;transition:.2s;}
   .cam-btn.primary{background:var(--accent);color:#fff;}
   .cam-btn.secondary{background:rgba(255,255,255,.12);color:#fff;border:1px solid rgba(255,255,255,.2);}
@@ -291,8 +291,12 @@
     <div class="camera-corner-tr"></div>
     <div class="camera-corner-bl"></div>
   </div>
-  <div class="cam-status" id="cam-status">Point camera at a barcode or album cover…</div>
+  <div class="cam-status" role="status" id="cam-status">Point camera at a barcode or album cover…</div>
   <div class="camera-hint">Barcode detected automatically. Tap "Read Cover Text" to run OCR on the current frame.</div>
+  <div class="camera-actions">
+    <button class="cam-btn primary" type="button" id="cam-retry" hidden>Try again</button>
+    <button class="cam-btn secondary" type="button" id="cam-photo">Choose photo</button>
+  </div>
   <div class="camera-actions">
     <button class="cam-btn secondary" id="cam-ocr-btn" type="button">📖 Read Cover Text</button>
     <button class="cam-btn secondary" id="cam-close-btn" type="button">✕ Cancel</button>
@@ -825,87 +829,131 @@ async function initBarcodeDetector(){
   } catch(e){ return null; }
 }
 
-// Start camera and open viewfinder overlay
-async function openCamera(){
-  const overlay = document.getElementById("camera-overlay");
-  const video   = document.getElementById("camera-video");
-  const status  = document.getElementById("cam-status");
+let cameraSession = 0;
+const camStatus = text => { field("cam-status").textContent = text; };
 
-  overlay.classList.remove("hidden");
-  status.textContent = "Starting camera…";
-
-  try {
-    cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
-      audio: false
-    });
-    video.srcObject = cameraStream;
-    await video.play();
-    status.textContent = "Point at a barcode or album cover…";
-    barcodeDetector = await initBarcodeDetector();
-    if(barcodeDetector){
-      startScanLoop();
-    } else {
-      status.textContent = "Barcode scanning not supported — tap 'Read Cover Text' to use OCR.";
-    }
-  } catch(err) {
-    // Camera access denied or unavailable — fall back to file picker
-    overlay.classList.add("hidden");
-    stopCamera();
-    scanStatus("Camera unavailable — using file picker instead.");
-    openFilePicker();
-  }
-}
-
-function stopCamera(){
+function releaseCamera(){
   scanLoopActive = false;
-  if(cameraStream){ cameraStream.getTracks().forEach(t=>t.stop()); cameraStream=null; }
-  const video = document.getElementById("camera-video");
-  video.srcObject = null;
-  document.getElementById("camera-overlay").classList.add("hidden");
+  if(cameraStream) cameraStream.getTracks().forEach(t=>t.stop());
+  cameraStream = null;
+  field("camera-video").srcObject = null;
 }
-
-// Continuous scan loop — reads frames from the live video and checks for barcodes
-function startScanLoop(){
+function stopCamera(){
+  cameraSession++;
+  releaseCamera();
+  field("camera-overlay").classList.add("hidden");
+}
+function cameraError(err){
+  field("cam-retry").onclick = openCamera;
+  cameraSession++;
+  releaseCamera();
+  field("camera-wrap").style.display = "none";
+  field("cam-ocr-btn").disabled = true;
+  field("cam-retry").hidden = false;
+  field("cam-retry").textContent = "Retry camera";
+  const messages = {
+    NotAllowedError:"Camera access blocked. Allow Camera in Chrome’s site settings and Android permissions, then retry.",
+    NotReadableError:"Camera unavailable. Close other camera apps and retry.",
+    NotFoundError:"No camera found. Choose a photo instead.",
+    AbortError:"Camera interrupted. Tap Retry camera."
+  };
+  camStatus(messages[err.name] || "Camera could not start (" + err.name + "). Retry or choose a photo.");
+}
+async function openCamera(){
+  const session = ++cameraSession;
+  releaseCamera();
+  field("cam-retry").onclick = openCamera;
+  const video = field("camera-video");
+  field("camera-overlay").classList.remove("hidden");
+  field("camera-wrap").style.display = "";
+  field("cam-retry").hidden = true;
+  field("cam-ocr-btn").disabled = true;
+  camStatus("Starting camera…");
+  try{
+    if(!navigator.mediaDevices?.getUserMedia) return cameraError({name:"NotFoundError"});
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:{ideal:"environment"}},audio:false
+    });
+    if(session!==cameraSession){ stream.getTracks().forEach(t=>t.stop()); return; }
+    cameraStream = stream;
+    stream.getVideoTracks()[0].onended = ()=>{
+      if(session===cameraSession) cameraError({name:"AbortError"});
+    };
+    video.muted = true;
+    video.srcObject = stream;
+    await video.play();
+    if(session!==cameraSession) return;
+    field("cam-ocr-btn").disabled = false;
+    const detector = await initBarcodeDetector();
+    if(session!==cameraSession) return;
+    barcodeDetector = detector;
+    if(detector) startScanLoop(session);
+    else camStatus("Automatic barcode reading unavailable. Read the cover or cancel to enter the barcode manually.");
+  }catch(err){ if(session===cameraSession) cameraError(err); }
+}
+function startScanLoop(session){
   scanLoopActive = true;
-  const video = document.getElementById("camera-video");
-  const status = document.getElementById("cam-status");
-  let lastDetect = 0;
-
+  camStatus("Centre the barcode in the frame.");
+  const video = field("camera-video");
+  let failures = 0;
   async function loop(){
-    if(!scanLoopActive) return;
-    const now = Date.now();
-    if(now - lastDetect > 300 && video.readyState >= 2){
-      lastDetect = now;
-      try {
+    if(session!==cameraSession || !scanLoopActive) return;
+    if(video.readyState>=2){
+      try{
         const codes = await barcodeDetector.detect(video);
-        if(codes && codes.length > 0){
-          const codeVal = codes[0].rawValue;
-          status.textContent = "Barcode found: " + codeVal + " — looking up…";
-          stopCamera();
-          scanStatus("Barcode detected: " + codeVal + ". Querying database…");
-          const cands = await lookupBarcode(codeVal);
-          processCandidates(cands, codeVal);
+        if(session!==cameraSession || !scanLoopActive) return;
+        failures = 0;
+        const code = codes.find(c=>/^(?:[0-9]{8}|[0-9]{12,13})$/.test(c.rawValue))?.rawValue;
+        if(code){
+          scanLoopActive = false;
+          field("lookup").value = code;
+          camStatus("Read " + code + " · Looking up release…");
+          const matches = await lookupBarcode(code);
+          if(session!==cameraSession) return;
+          const retry = field("cam-retry");
+          retry.hidden = false;
+          if(matches.length){
+            camStatus("Found " + matches[0].artist + " — " + matches[0].album);
+            retry.textContent = "View matches";
+            retry.onclick = ()=>{
+              stopCamera();
+              processCandidates(matches,code);
+              field("scan-results").scrollIntoView({block:"center"});
+            };
+          }else{
+            camStatus("Read " + code + " but no result returned. Retry, read the cover or cancel to search by title.");
+            retry.textContent = "Scan again";
+          }
           return;
         }
-      } catch(e){}
+      }catch(err){
+        if(session!==cameraSession) return;
+        if(++failures>=3){
+          camStatus("Barcode reader failed. Retry or read the cover.");
+          field("cam-retry").hidden = false;
+          return;
+        }
+      }
     }
-    requestAnimationFrame(loop);
+    setTimeout(loop,300);
   }
-  requestAnimationFrame(loop);
+  loop();
 }
-
+document.getElementById("cam-photo").onclick = ()=>{stopCamera();openFilePicker();};
 // Capture a still frame from video for OCR
 async function captureAndOCR(){
   const video = document.getElementById("camera-video");
   const status = document.getElementById("cam-status");
-  if(!video.srcObject){ return; }
+  if(!video.srcObject || !video.videoWidth){ return; }
+  const session = cameraSession;
   status.textContent = "Capturing frame for OCR…";
   const canvas = document.createElement("canvas");
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
   canvas.getContext("2d").drawImage(video, 0, 0);
   canvas.toBlob(async (blob) => {
+    if(session!==cameraSession) return;
+    if(!blob){camStatus("Could not capture photo. Try again.");return;}
     stopCamera();
     scanStatus("Analysing cover text…");
     await runOCR(blob);
@@ -959,7 +1007,7 @@ function openFilePicker(){
   const inp = document.createElement("input");
   inp.type = "file";
   inp.accept = "image/*";
-  inp.capture = "environment";
+  inp.oncancel = ()=>inp.remove();
   inp.style.display = "none";
   document.body.appendChild(inp);
   inp.addEventListener("change", async e => {
@@ -996,12 +1044,7 @@ document.getElementById("scan-btn").addEventListener("click", async () => {
   scannedImageUrl = "";
   document.getElementById("scan-results").innerHTML = "";
   scanStatus("");
-  if(navigator.mediaDevices && navigator.mediaDevices.getUserMedia){
-    await openCamera();
-  } else {
-    scanStatus("Camera API not available — using file picker.");
-    openFilePicker();
-  }
+  await openCamera();
 });
 
 // Camera overlay controls
